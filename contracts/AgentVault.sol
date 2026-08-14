@@ -14,6 +14,14 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
     bytes32 public constant BACKEND_ROLE = keccak256("BACKEND_ROLE");
     bytes32 public constant PROTOCOL_ADMIN_ROLE = keccak256("PROTOCOL_ADMIN_ROLE");
 
+    struct DepositRecord {
+        uint256 assets;
+        uint256 shares;
+        uint256 timestamp;
+    }
+
+    mapping(address => DepositRecord[]) public depositRecords;
+
     struct WithdrawalRequest {
         uint256 assets;
         uint256 shares;
@@ -452,12 +460,22 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
         uint256 depositAmount = _convertToAssets(shares, Math.Rounding.Ceil);
         require(depositAmount >= minDepositAmount, "Amount is below minimum deposit");
         _updateCostOnDeposit(receiver, depositAmount);
+        depositRecords[receiver].push(DepositRecord({
+            assets: depositAmount,
+            shares: shares,
+            timestamp: block.timestamp
+        }));
         return super.mint(shares, receiver);
     }
 
     function deposit(uint256 assets, address receiver) public override whenUpToDate whenUnderCap(assets) returns (uint256) {
         require(assets >= minDepositAmount, "Amount is below minimum deposit");
         _updateCostOnDeposit(receiver, assets);
+        depositRecords[receiver].push(DepositRecord({
+            assets: assets,
+            shares: previewDeposit(assets),
+            timestamp: block.timestamp
+        }));
         return super.deposit(assets, receiver);
     }
 
