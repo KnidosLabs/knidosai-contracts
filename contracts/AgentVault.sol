@@ -87,6 +87,7 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
     enum ActionType { Add, Remove }
     uint256 public constant MIN_SIGNERS = 2;
+    uint256 public constant REQUEST_EXPIRY = 7 days;
 
     struct SignerChangeRequest {
         ActionType action;
@@ -177,7 +178,7 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
         _grantRole(PROTOCOL_ADMIN_ROLE, admin);
         _grantRole(BACKEND_ROLE, backend);
 
-        require(_multisigSigners.length > 0, "No admins");
+        require(_multisigSigners.length >= MIN_SIGNERS, "Not enough multisig signers");
         treasury = _treasury;
         MIN_EXCHANGE_RATE = 5 * (10 ** 17); // 1 share = 0.5 asset
         exchangeRate = 1 * (10 ** 18); // 1 share = 1 asset 
@@ -297,9 +298,18 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
             "Invalid signer change request"
         );
 
+        // An abandoned request must not block signer changes forever.
+        if (
+            signerChangeRequest.approvalCount > 0 &&
+            block.timestamp > signerChangeRequestStartedAt + REQUEST_EXPIRY
+        ) {
+            _resetSignerChangeApprovals();
+        }
+
         if (signerChangeRequest.approvalCount == 0) {
             signerChangeRequest.action = action;
             signerChangeRequest.target = target;
+            signerChangeRequestStartedAt = block.timestamp;
         }
 
         require(signerChangeRequest.action == action && signerChangeRequest.target == target, "Conflicting Request parameters");
@@ -327,9 +337,33 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
                 requiredApprovals = (multisigSigners.length + 1) / 2;
             }
 
-            signerChangeRequest.approvalCount = 0;
-            for (uint256 i = 0; i < multisigSigners.length; i++) {
-                signerChangeRequest.approvals[multisigSigners[i]] = false;
+            if (action == ActionType.Remove) {
+                _clearRemovedSignerVotes(target);
+            }
+            _resetSignerChangeApprovals();
+        }
+    }
+
+    function _resetSignerChangeApprovals() internal {
+        for (uint256 i = 0; i < multisigSigners.length; i++) {
+            signerChangeRequest.approvals[multisigSigners[i]] = false;
+        }
+        signerChangeRequest.approvals[signerChangeRequest.target] = false;
+        signerChangeRequest.approvalCount = 0;
+        signerChangeRequestStartedAt = 0;
+    }
+
+    /// @dev A removed signer's pending votes must not execute later changes.
+    function _clearRemovedSignerVotes(address removed) internal {
+        if (capChangeRequest.approvals[removed]) {
+            capChangeRequest.approvals[removed] = false;
+            if (capChangeRequest.approvalCount > 0) capChangeRequest.approvalCount -= 1;
+        }
+        for (uint256 i = 0; i < whitelistRequestIds.length; i++) {
+            WhitelistChangeRequest storage req = whitelistChangeRequests[whitelistRequestIds[i]];
+            if (!req.executed && req.approvals[removed]) {
+                req.approvals[removed] = false;
+                if (req.approvalCount > 0) req.approvalCount -= 1;
             }
         }
     }
@@ -339,6 +373,10 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
         require(!req.approvals[_msgSender()], "Already approved");
         require(!req.executed, "Already executed");
+        if (!whitelistRequestTracked[reqId]) {
+            whitelistRequestTracked[reqId] = true;
+            whitelistRequestIds.push(reqId);
+        }
         if (req.approvalCount == 0) {
             req.target = target;
             req.allowTransfer = allowTransfer;
@@ -356,13 +394,20 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
     }
 
     function assetsCapChange(uint256 newTarget) external onlyMultisigSigners {
-        if (capChangeRequest.target != newTarget) {
-            capChangeRequest.target = newTarget;
-            capChangeRequest.approvalCount = 0;
-            for (uint256 i = 0; i < multisigSigners.length; i++) {
-                capChangeRequest.approvals[multisigSigners[i]] = false;
-            }
+        // An abandoned request expires instead of blocking cap changes,
+        // but a single signer cannot wipe other signers' approvals by
+        // proposing a different target while a request is live.
+        if (
+            capChangeRequest.approvalCount > 0 &&
+            block.timestamp > capChangeRequestStartedAt + REQUEST_EXPIRY
+        ) {
+            _resetCapChangeApprovals();
         }
+        if (capChangeRequest.approvalCount == 0) {
+            capChangeRequest.target = newTarget;
+            capChangeRequestStartedAt = block.timestamp;
+        }
+        require(capChangeRequest.target == newTarget, "Conflicting Request parameters");
 
         require(!capChangeRequest.approvals[_msgSender()], "Already approved");
         capChangeRequest.approvals[_msgSender()] = true;
@@ -370,11 +415,16 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
         if (capChangeRequest.approvalCount >= requiredApprovals) {
             totalAssetsCap = capChangeRequest.target;
-            capChangeRequest.approvalCount = 0;
-            for (uint256 i = 0; i < multisigSigners.length; i++) {
-                capChangeRequest.approvals[multisigSigners[i]] = false;
-            }
+            _resetCapChangeApprovals();
         }
+    }
+
+    function _resetCapChangeApprovals() internal {
+        for (uint256 i = 0; i < multisigSigners.length; i++) {
+            capChangeRequest.approvals[multisigSigners[i]] = false;
+        }
+        capChangeRequest.approvalCount = 0;
+        capChangeRequestStartedAt = 0;
     }
 
     function protocolWithdraw(
@@ -736,4 +786,10 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
             }
         }
     }
+
+    // --- Appended storage (upgrade-safe): multisig request hygiene ---
+    uint256 public signerChangeRequestStartedAt;
+    uint256 public capChangeRequestStartedAt;
+    uint256[] public whitelistRequestIds;
+    mapping(uint256 => bool) public whitelistRequestTracked;
 }
