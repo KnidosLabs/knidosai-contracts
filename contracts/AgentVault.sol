@@ -97,6 +97,15 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
     SignerChangeRequest public signerChangeRequest;
 
+    // Appended after all pre-existing state variables to keep the storage
+    // layout upgrade-compatible. Total performance fees owed to the treasury
+    // for withdrawal requests that have not been claimed yet. These assets
+    // are still custodied by the vault, so they are reserved from
+    // protocolWithdraw and count against totalAssetsCap (see issue #1).
+    // NOTE for upgrades with in-flight requests: seed this with the sum of
+    // `fee` over all unclaimed requests, or upgrade when none are pending.
+    uint256 public totalWithdrawingFees;
+
     // --- Events ---
 
     event WithdrawalRequested(uint256 indexed id, address indexed owner, address receiver, uint256 shares, uint256 assets, uint256 fee, uint256 feeRatio);
@@ -150,8 +159,21 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
     }
 
     modifier whenUnderCap(uint256 assetsToAdd) {
-        require(totalAssets() + assetsToAdd <= totalAssetsCap, "Vault Cap Reached");
+        require(_totalCustodiedAssets() + assetsToAdd <= totalAssetsCap, "Vault Cap Reached");
         _;
+    }
+
+    /**
+    * @notice Assets the vault still custodies and owes: live share value
+    *         plus pending (unclaimed) withdrawal payouts and their fees.
+    * @dev requestWithdrawal() burns shares immediately, so supply-based
+    *      totalAssets() alone drops pending liabilities even though the
+    *      assets stay in the vault until claimWithdrawal(). Cap checks
+    *      must use this figure, otherwise the cap can be bypassed
+    *      repeatedly during the redemption period (issue #1).
+    */
+    function _totalCustodiedAssets() internal view returns (uint256) {
+        return totalAssets() + totalWithdrawingAssets + totalWithdrawingFees;
     }
 
     constructor() {
@@ -382,7 +404,12 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
         uint256 amount,
         address destination
     ) external onlyWhitelisted(destination) onlyBackendAndAdmin nonReentrant {
-        require(amount <= (IERC20(_asset).balanceOf(address(this)) - totalWithdrawingAssets), "Insufficient available balance to protocol withdraw.");
+        // Reserve everything still owed on pending withdrawals: the net
+        // payout to users plus the performance fee owed to the treasury.
+        // The reserve is denominated in the vault asset, so it only
+        // applies when withdrawing that asset.
+        uint256 reserved = _asset == asset() ? totalWithdrawingAssets + totalWithdrawingFees : 0;
+        require(amount + reserved <= IERC20(_asset).balanceOf(address(this)), "Insufficient available balance to protocol withdraw.");
         IERC20(_asset).safeTransfer(destination, amount);
         emit AssetWithdrawnByProtocol(destination, _asset, amount);
     }
@@ -482,13 +509,15 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
     // --- Override maxDeposit and maxMint functions for compliance ---
 
     function maxMint(address) public view override virtual returns (uint256) {
-        if (totalAssets() >= totalAssetsCap) return 0;
-        return previewDeposit(totalAssetsCap - totalAssets());
+        uint256 custodied = _totalCustodiedAssets();
+        if (custodied >= totalAssetsCap) return 0;
+        return previewDeposit(totalAssetsCap - custodied);
     }
 
     function maxDeposit(address) public view override virtual returns (uint256) {
-        if (totalAssets() >= totalAssetsCap) return 0;
-        return totalAssetsCap - totalAssets();
+        uint256 custodied = _totalCustodiedAssets();
+        if (custodied >= totalAssetsCap) return 0;
+        return totalAssetsCap - custodied;
     }
 
     // --- Override default withdraw/redeem flow of ERC4626 ---
@@ -564,6 +593,7 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
         latestRequestId = requestId;
         totalWithdrawingAssets += assets;
+        totalWithdrawingFees += performanceFee;
         totalWithdrawingShares += shares;
 
         emit WithdrawalRequested(requestId, owner, receiver, shares, assets, performanceFee, PERFORMANCE_FEE_BPS);
@@ -601,6 +631,7 @@ contract CustomVault is Initializable, UUPSUpgradeable, ERC4626Upgradeable, Acce
 
         request.claimed = true;
         totalWithdrawingAssets -= request.assets;
+        totalWithdrawingFees -= request.fee;
         totalWithdrawingShares -= request.shares;
 
         IERC20(asset()).safeTransfer(request.receiver, request.assets);
